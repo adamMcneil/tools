@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Turn customer Microsoft sign-in (CustomerSso) on or off in the MyCTI API's local user-secrets.
+#
+#   mycti-customer-sso-local              # on: writes every CustomerSso key
+#   mycti-customer-sso-local --off        # off: removes every CustomerSso key
+#   mycti-customer-sso-local --dry-run    # prints the keys it would write
+#   mycti-customer-sso-local --repo PATH  # another checkout or worktree (default ~/MyCTI)
+#   mycti-customer-sso-local --id ID      # a user-secrets id instead of the API project's
+#
+# Values: app "MYCTI - SSO (DEV/TEST)" (45c5cf4a), the certificate in
+# ~/.config/mycti/customer-sso-dev (the same one MyCti-DEV holds), the API on
+# http://localhost:5000 and the frontend on http://localhost:3000. Restart the API after.
+#
+# Microsoft accepts the round trip only once the app registration lists
+# http://localhost:5000/api/auth/sso/customer/callback and .../consent and has the
+# certificate's public half (customer-sso-dev.cer). Until then the Customer Admin tab
+# offers Connect, but a test sign-in fails at Microsoft.
+#
+# The section is all-or-nothing (a partial one stops the API at startup), so this writes
+# every key in one go, and drops CustomerSso:ClientSecret (secret and certificate together
+# are also a startup error). Values reach dotnet on stdin, never argv; it prints names only.
+# Docker runs read .env.local instead; scripts/env-local-from-user-secrets.sh does not copy these.
+set -euo pipefail
+
+repo="$HOME/MyCTI"
+cert_dir="$HOME/.config/mycti/customer-sso-dev"
+mode=on
+dry_run=false
+secrets_id=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --off) mode=off; shift ;;
+    --dry-run) dry_run=true; shift ;;
+    --repo) repo="${2:?--repo needs a path}"; shift 2 ;;
+    --id) secrets_id="${2:?--id needs a user-secrets id}"; shift 2 ;;
+    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+done
+
+command -v dotnet >/dev/null || { echo "dotnet is not on PATH." >&2; exit 1; }
+if [[ -n "$secrets_id" ]]; then
+  target=(--id "$secrets_id")
+else
+  api_project="$repo/my-cti-backend/src/MyCTI.API"
+  [[ -f "$api_project/MyCTI.API.csproj" ]] || { echo "No MyCTI.API project under $repo (use --repo)." >&2; exit 1; }
+  target=(--project "$api_project")
+fi
+
+existing=()
+while IFS= read -r line; do
+  [[ "$line" == CustomerSso:*" = "* ]] && existing+=("${line%% = *}")
+done < <(dotnet user-secrets list "${target[@]}" 2>/dev/null || true)
+
+if [[ "$mode" == off ]]; then
+  if [[ ${#existing[@]} -eq 0 ]]; then
+    echo "No CustomerSso keys in user-secrets; customer Microsoft sign-in is already off."
+    exit 0
+  fi
+  for key in "${existing[@]}"; do
+    if [[ "$dry_run" == true ]]; then
+      echo "would remove $key"
+    else
+      dotnet user-secrets remove "$key" "${target[@]}" >/dev/null
+      echo "removed $key"
+    fi
+  done
+  exit 0
+fi
+
+pfx="$cert_dir/customer-sso-dev.pfx"
+password_file="$cert_dir/customer-sso-dev.pfx.password"
+[[ -r "$pfx" && -r "$password_file" ]] || { echo "Certificate not found: $pfx and $password_file." >&2; exit 1; }
+
+# The keys this writes; anything else under CustomerSso (CtiNotifyEmail) is left as it is.
+keys=(ClientId CertificateBase64 CertificatePassword RedirectUri ConsentRedirectUri FrontendBaseUrl)
+if [[ "$dry_run" == true ]]; then
+  printf 'would set CustomerSso:%s\n' "${keys[@]}"
+  [[ " ${existing[*]} " == *" CustomerSso:ClientSecret "* ]] && echo "would remove CustomerSso:ClientSecret"
+  exit 0
+fi
+
+PFX="$pfx" PASSWORD_FILE="$password_file" python3 -I -c '
+import base64, json, os
+with open(os.environ["PFX"], "rb") as f:
+    pfx = base64.b64encode(f.read()).decode()
+with open(os.environ["PASSWORD_FILE"]) as f:
+    password = f.read().strip()
+print(json.dumps({"CustomerSso": {
+    "ClientId": "45c5cf4a-a77d-4c6b-9455-8c4395d3dd17",
+    "CertificateBase64": pfx,
+    "CertificatePassword": password,
+    "RedirectUri": "http://localhost:5000/api/auth/sso/customer/callback",
+    "ConsentRedirectUri": "http://localhost:5000/api/auth/sso/customer/consent",
+    "FrontendBaseUrl": "http://localhost:3000",
+}}))' | dotnet user-secrets set "${target[@]}" >/dev/null
+printf 'set CustomerSso:%s\n' "${keys[@]}"
+
+if [[ " ${existing[*]} " == *" CustomerSso:ClientSecret "* ]]; then
+  dotnet user-secrets remove CustomerSso:ClientSecret "${target[@]}" >/dev/null
+  echo "removed CustomerSso:ClientSecret (the certificate replaces it)"
+fi
+echo "Restart the API (dotnet run) to pick these up."

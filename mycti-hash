@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+# BCrypt hash of a MyCTI password for Users.PasswordHash, as AuthenticationService.HashPassword makes it.
+"""
+mycti-hash                       type the password twice (hidden); prints its hash
+mycti-hash -c '<hash>'           type a password; says whether it matches the hash
+printf '%s' "$pw" | mycti-hash   hash a piped password, for scripts
+
+MyCTI hashes with BCrypt.Net-Next 4.0.3 defaults ($2a$, work factor 11), so these hashes
+verify at login. The password is never an argument, which would leave it in shell history.
+It must pass the reset-password rules (8+ characters, a number, a special character): login
+refuses a password under 8 characters before it even looks at the hash.
+
+The hash alone goes to stdout. On a terminal, the SQL that sets it the way Forgot password
+does goes to stderr. Run that at the mysql> prompt, not inside mysql -e "...", where the shell
+expands the $2a$11$... in the hash and the stored hash matches nothing.
+"""
+import getpass
+import re
+import sys
+
+import bcrypt
+
+ROUNDS = 11
+PREFIX = b"2a"
+# ResetPasswordRequestDtoValidator's special characters.
+SPECIAL = re.compile(r"""[!@#$%^&*(),.?"':{}|<>]""")
+
+SQL = """
+-- Set it the way Forgot password does (lockout cleared, access tokens and sessions ended):
+UPDATE Users
+   SET PasswordHash = '{hash}', LastPasswordUpdate = UTC_TIMESTAMP(6),
+       PasswordResetToken = NULL, PasswordResetTokenExpiry = NULL,
+       IsLockedOut = 0, FailedLoginAttempts = 0, LockoutEndDate = NULL, LastFailedLoginAttempt = NULL
+ WHERE Email = '<email>';
+UPDATE UserSessions SET IsRevoked = 1, RevokedAt = UTC_TIMESTAMP(6)
+ WHERE IsRevoked = 0 AND UserId = (SELECT Id FROM Users WHERE Email = '<email>');"""
+
+
+def read_password(prompt):
+    if sys.stdin.isatty():
+        return getpass.getpass(prompt)
+    return sys.stdin.readline().rstrip("\r\n")
+
+
+def rule_failures(password):
+    if len(password) < 8:
+        yield "Password must be at least 8 characters"
+    if not re.search(r"[0-9]", password):
+        yield "Password must contain at least one number"
+    if not SPECIAL.search(password):
+        yield "Password must contain at least one special character"
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if len(args) == 2 and args[0] in ("-c", "--check"):
+        try:
+            ok = bcrypt.checkpw(read_password("Password: ").encode(), args[1].encode())
+        except ValueError:
+            print("mycti-hash: that is not a BCrypt hash", file=sys.stderr)
+            return 2
+        print("MATCH" if ok else "NO MATCH")
+        return 0 if ok else 1
+    if args:
+        print("usage: mycti-hash [-c '<hash>']   (mycti-hash -h for more)", file=sys.stderr)
+        return 2
+
+    password = read_password("Password: ")
+    if sys.stdin.isatty() and password != getpass.getpass("Confirm password: "):
+        print("Passwords do not match", file=sys.stderr)
+        return 1
+    failures = list(rule_failures(password))
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        return 1
+
+    digest = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=ROUNDS, prefix=PREFIX)).decode()
+    print(digest)
+    if sys.stderr.isatty():
+        print(SQL.format(hash=digest), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
