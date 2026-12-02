@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Open tig on only the long-lived branches (dev, test, main, master, local and origin); extra args go to tig, e.g. logm --first-parent.
+git rev-parse --git-dir >/dev/null || exit 1
+
+refs=()
+for b in dev test main master; do
+  for r in "refs/heads/$b" "refs/remotes/origin/$b"; do
+    git show-ref --verify --quiet "$r" && refs+=("$r")
+  done
+done
+
+if [ ${#refs[@]} -eq 0 ]; then
+  echo "logm: no dev, test, main or master branch here (local or origin)" >&2
+  exit 1
+fi
+
+exec tig "${refs[@]}" "$@"
